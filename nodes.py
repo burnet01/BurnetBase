@@ -159,20 +159,21 @@ class BurnetBaseLoadVideo:
                 "custom_height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 2, "tooltip": "Maximum height. 0 = no limit. If width is also set, the frame is fitted inside both."}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGINT, "tooltip": "Maximum number of frames to load. 0 = no limit."}),
                 "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": BIGINT, "tooltip": "Frames to skip at the start of the video."}),
-                "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGINT, "tooltip": "Load only every Nth frame. Affects every output."}),
-                "skip_n_frames": ("INT", {"default": 23, "min": 0, "max": BIGINT, "tooltip": "Only affects the skip_n_images output: frames dropped after each one kept. 23 at 24 FPS = 1 frame per second."}),
+                "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGINT, "tooltip": "Keep every Nth frame in ALL outputs. 1 = every frame, 2 = every 2nd. To thin out only skip_n_images, use the setting below."}),
+                "skip_n_frames": ("INT", {"default": 23, "min": 0, "max": BIGINT, "display_name": "skip_n_images: frames to skip", "tooltip": "Only changes the skip_n_images output. Keeps 1 frame, skips this many, then repeats. 0 = keep every frame, 1 = every 2nd, 2 = every 3rd. At 24 FPS: 23 = 1 frame per second, 11 = 2 per second, 47 = 1 every 2 seconds."}),
             }
         }
 
-    RETURN_TYPES = ("IMAGE", "VIDEO", "AUDIO", "IMAGE", "INT", "FLOAT")
-    RETURN_NAMES = ("images", "video", "audio", "skip_n_images", "frame_count", "fps")
+    RETURN_TYPES = ("IMAGE", "VIDEO", "AUDIO", "IMAGE", "INT", "FLOAT", "FLOAT")
+    RETURN_NAMES = ("images", "video", "audio", "skip_n_images", "frame_count", "fps", "skip_n_fps")
     OUTPUT_TOOLTIPS = (
         "All loaded frames. Connect to the videos input of Generate Text.",
         "The reduced video, with audio.",
         "Audio matching the loaded frames. Empty if the video has no sound.",
-        "The loaded frames thinned out by skip_n_frames. For inputs that treat every frame as a separate image.",
+        "Fewer frames: keeps 1, skips the number you set, then repeats. For inputs that treat every frame as a separate image.",
         "Number of frames in images.",
         "Frame rate of images and video.",
+        "Frame rate of skip_n_images. Connect to Create Video so it plays at normal speed.",
     )
     FUNCTION = "load"
     CATEGORY = "BurnetBase"
@@ -184,8 +185,9 @@ class BurnetBaseLoadVideo:
         audio = load_audio(path, start, float(len(images) / fps))
         video_out = InputImpl.VideoFromComponents(Types.VideoComponents(images=images, audio=audio, frame_rate=fps))
         thinned = images[::skip_n_frames + 1]
-        print(f"[BurnetBase] {video}: {len(images)} frames at {images.shape[2]}x{images.shape[1]}, {float(fps):.3f} fps; skip_n_images: {len(thinned)} frames")
-        return (images, video_out, audio, thinned, len(images), float(fps))
+        thinned_fps = float(fps / (skip_n_frames + 1))
+        print(f"[BurnetBase] {video}: {len(images)} frames at {images.shape[2]}x{images.shape[1]}, {float(fps):.3f} fps; skip_n_images: {len(thinned)} frames, {thinned_fps:.3f} fps")
+        return (images, video_out, audio, thinned, len(images), float(fps), thinned_fps)
 
     @classmethod
     def IS_CHANGED(cls, video, **kwargs):
