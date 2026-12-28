@@ -164,16 +164,17 @@ class BurnetBaseLoadVideo:
             }
         }
 
-    RETURN_TYPES = ("IMAGE", "VIDEO", "AUDIO", "IMAGE", "INT", "FLOAT", "FLOAT")
-    RETURN_NAMES = ("images", "video", "audio", "skip_n_images", "frame_count", "fps", "skip_n_fps")
+    RETURN_TYPES = ("IMAGE", "VIDEO", "AUDIO", "IMAGE", "INT", "FLOAT", "FLOAT", "INT")
+    RETURN_NAMES = ("images", "video", "audio", "skip_n_images", "loaded_frame_count", "fps", "skip_n_fps", "skip_n_frame_count")
     OUTPUT_TOOLTIPS = (
         "All loaded frames. Connect to the videos input of Generate Text.",
         "The reduced video, with audio.",
         "Audio matching the loaded frames. Empty if the video has no sound.",
         "Fewer frames: keeps 1, skips the number you set, then repeats. For inputs that treat every frame as a separate image.",
-        "Number of frames in images.",
+        "Number of frames loaded into images and video, after force_rate, frame_load_cap and the other settings.",
         "Frame rate of images and video.",
         "Frame rate of skip_n_images. Connect to Create Video so it plays at normal speed.",
+        "Number of frames in skip_n_images.",
     )
     FUNCTION = "load"
     CATEGORY = "BurnetBase"
@@ -187,7 +188,7 @@ class BurnetBaseLoadVideo:
         thinned = images[::skip_n_frames + 1]
         thinned_fps = float(fps / (skip_n_frames + 1))
         print(f"[BurnetBase] {video}: {len(images)} frames at {images.shape[2]}x{images.shape[1]}, {float(fps):.3f} fps; skip_n_images: {len(thinned)} frames, {thinned_fps:.3f} fps")
-        return (images, video_out, audio, thinned, len(images), float(fps), thinned_fps)
+        return (images, video_out, audio, thinned, len(images), float(fps), thinned_fps, len(thinned))
 
     @classmethod
     def IS_CHANGED(cls, video, **kwargs):
