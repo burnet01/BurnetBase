@@ -26,6 +26,8 @@ function setup(node) {
   if (!w("time_unit")) return;
   // The player below replaces ComfyUI's own preview, which can only show the whole file.
   node.hideOutputImages = true;
+  // It would still fetch the full original in the background, but skips nodes that are "loading".
+  Object.defineProperty(node, "isLoading", { get: () => true, set() {}, configurable: true });
   const addDOMWidget = node.addDOMWidget;
   node.addDOMWidget = function (name, ...args) {
     return name === "video-preview" ? {} : addDOMWidget.call(this, name, ...args);
@@ -46,13 +48,15 @@ function setup(node) {
   const text = el("span", "", row);
 
   let nativeRate = 0;
+  let duration = 0;
+  let progress = null; // of the small preview copy, while it is being made
   let source = null;
   let unit = w("time_unit").value;
 
   const seconds = () => w("time_unit").value === "seconds";
   const nth = () => Math.max(1, w("select_every_nth").value);
   const rate = () => w("force_rate").value || nativeRate || 24;
-  const total = () => (Number.isFinite(video.duration) ? video.duration : 0);
+  const total = () => (Number.isFinite(video.duration) ? video.duration : duration);
 
   // Start and length of the cut in seconds. Length 0 = to the end.
   const read = (inSeconds) =>
@@ -89,6 +93,7 @@ function setup(node) {
     cutEl.style.width = pct(Math.max(0, end - start));
     head.style.left = pct(video.currentTime || 0);
     if (!source) text.textContent = "No video selected";
+    else if (progress !== null) text.textContent = `Making a light preview... ${Math.round(progress * 100)}%`;
     else if (video.error) text.textContent = "This video can't be previewed here, but it can still load.";
     else if (!total()) text.textContent = "Loading...";
     else if (end <= start) text.textContent = "The cut starts after the video ends";
@@ -97,8 +102,15 @@ function setup(node) {
       text.textContent = `${start.toFixed(2)}s to ${end.toFixed(2)}s  |  ${(end - start).toFixed(2)}s, about ${frames} frames`;
     }
   };
+  // One seek at a time: while one is running, only the newest request is remembered.
+  let nextSeek = null;
+  const seek = (t) => {
+    if (!video.readyState) return;
+    if (video.seeking) nextSeek = t;
+    else video.currentTime = t;
+  };
   const seekToStart = () => {
-    if (total()) video.currentTime = Math.min(cut()[0], Math.max(0, total() - 0.01));
+    if (total()) seek(Math.min(cut()[0], Math.max(0, total() - 0.01)));
   };
   const changed = () => {
     refresh();
@@ -110,23 +122,38 @@ function setup(node) {
     if (value === source) return;
     source = value;
     video.pause();
-    if (!value) {
-      video.removeAttribute("src");
-      video.load();
-      return refresh();
-    }
+    video.removeAttribute("src");
+    video.load();
+    nativeRate = duration = 0;
+    progress = null;
+    nextSeek = null;
+    refresh();
+    if (!value) return;
+
     const [, path, type] = String(value).match(/^(.*?)(?: \[(input|output|temp)\])?$/);
     const slash = path.lastIndexOf("/");
-    const query = new URLSearchParams({ filename: path.slice(slash + 1), subfolder: slash < 0 ? "" : path.slice(0, slash), type: type ?? "input" });
-    video.src = api.apiURL(`/view?${query}`);
-    refresh();
-    nativeRate = 0;
+    let file = { filename: path.slice(slash + 1), subfolder: slash < 0 ? "" : path.slice(0, slash), type: type ?? "input" };
     try {
-      const response = await api.fetchApi(`/burnetbase/info?${new URLSearchParams({ video: value })}`);
-      if (response.ok && source === value) nativeRate = (await response.json()).fps;
+      for (;;) {
+        const response = await api.fetchApi(`/burnetbase/preview?${new URLSearchParams({ video: value })}`);
+        if (source !== value) return;
+        if (!response.ok) break;
+        const info = await response.json();
+        nativeRate = info.fps;
+        duration = info.duration;
+        if (info.status === "ready") file = { filename: info.filename, subfolder: info.subfolder, type: "temp" };
+        if (info.status !== "working") break;
+        progress = info.progress;
+        refresh();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        if (source !== value) return;
+      }
     } catch (e) {
-      console.warn("[BurnetBase] could not read the frame rate", e);
+      console.warn("[BurnetBase] could not get the preview", e);
     }
+    if (source !== value) return;
+    progress = null;
+    video.src = api.apiURL(`/view?${new URLSearchParams(file)}`);
     refresh();
   };
 
@@ -162,7 +189,13 @@ function setup(node) {
   play.onclick = video.onclick = toggle;
   video.onplay = video.onpause = () => (play.textContent = video.paused ? "Play cut" : "Pause");
   video.onloadedmetadata = changed;
-  video.onerror = video.onseeked = refresh;
+  video.onerror = refresh;
+  video.onseeked = () => {
+    const t = nextSeek;
+    nextSeek = null;
+    if (t !== null) seek(t);
+    refresh();
+  };
   video.onended = () => {
     seekToStart();
     video.play().catch(() => {});
@@ -171,7 +204,7 @@ function setup(node) {
   const tick = () => {
     if (!video.paused) {
       const [start, end] = cut();
-      if (end > start && end < total() && video.currentTime >= end) video.currentTime = start;
+      if (end > start && end < total() && video.currentTime >= end) seek(start);
       head.style.left = `${(video.currentTime / total()) * 100}%`;
     }
     ticking = requestAnimationFrame(tick);
@@ -199,7 +232,7 @@ function setup(node) {
         show = clamp(t, Math.min(start + step, total()), total());
         write(seconds(), start, show >= total() - 0.001 ? 0 : show - start);
       }
-      video.currentTime = Math.min(show, total() - 0.01);
+      seek(Math.min(show, total() - 0.01));
       refresh();
     };
     move(e);
@@ -228,6 +261,7 @@ function setup(node) {
   const onRemoved = node.onRemoved;
   node.onRemoved = function (...args) {
     cancelAnimationFrame(ticking);
+    source = null;
     video.pause();
     video.removeAttribute("src");
     video.load();

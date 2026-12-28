@@ -1,17 +1,15 @@
-import asyncio
+import math
 import os
 from fractions import Fraction
 
 import av
 import numpy as np
 import torch
-from aiohttp import web
 
 import comfy.model_management
 import comfy.utils
 import folder_paths
 from comfy_api.latest import InputImpl, Types
-from server import PromptServer
 
 BIGINT = 2**31 - 1
 
@@ -35,9 +33,21 @@ def nearest_exact(image, width, height):
     return image[ys[:, None], xs]
 
 
-def timed_frames(container, stream, native_rate):
-    """Yields (frame, start, end) in seconds, relative to the first frame."""
+def timed_frames(container, stream, native_rate, seek_to=0):
+    """Yields (frame, start, end) in seconds, relative to the first frame.
+
+    seek_to: jump near this time first, so a late cut doesn't decode everything before it.
+    """
     held, held_time, origin = None, 0.0, None
+    if seek_to > 3:
+        origin = next(container.decode(stream)).time
+        if origin is not None:
+            for target in (seek_to - 1, 0):  # back to the beginning if the jump lands too late
+                container.seek(max(0, int((origin + target) / stream.time_base)), stream=stream)
+                first = next(container.decode(stream), None)
+                if first is not None and first.time is not None and first.time - origin <= seek_to:
+                    break
+            container.seek(max(0, int((origin + target) / stream.time_base)), stream=stream)
     for frame in container.decode(stream):
         comfy.model_management.throw_exception_if_processing_interrupted()
         time = frame.time
@@ -79,9 +89,11 @@ def load_frames(path, force_rate, width, height, cap, skip_first, every_nth, sec
         clip_start = None
         origin = None
         done = False
-        for frame, start, end in timed_frames(container, stream, native_rate):
+        seek_to = skip_first / float(rate) if force_rate > 0 else 0
+        for frame, start, end in timed_frames(container, stream, native_rate, seek_to):
             if origin is None:
-                origin = frame.time or 0.0
+                origin = (frame.time or 0.0) - start
+                index = max(0, math.ceil((start - 1e-6) * rate)) if force_rate > 0 else 0
             if force_rate > 0:
                 # This source frame is on screen for every output tick before `end`.
                 repeats = 0
@@ -153,29 +165,6 @@ def load_audio(path, start, duration):
     if output is None:
         return None
     return {"waveform": torch.from_numpy(output).unsqueeze(0), "sample_rate": sample_rate}
-
-
-def video_fps(path):
-    with av.open(path) as container:
-        stream = container.streams.video[0]
-        return float(stream.average_rate or stream.guessed_rate or 24)
-
-
-@PromptServer.instance.routes.get("/burnetbase/info")
-async def video_info(request):
-    """Original frame rate of a video, which browsers don't expose. Used by the preview."""
-    name = request.query.get("video", "")
-    base = folder_paths.annotated_filepath(name)[1] or folder_paths.get_input_directory()
-    try:
-        path = os.path.realpath(folder_paths.get_annotated_filepath(name))
-    except ValueError:  # path outside the allowed folders
-        return web.json_response({"error": "not found"}, status=404)
-    if not path.startswith(os.path.realpath(base) + os.sep) or not os.path.isfile(path):
-        return web.json_response({"error": "not found"}, status=404)
-    try:
-        return web.json_response({"fps": await asyncio.to_thread(video_fps, path)})
-    except (av.error.FFmpegError, IndexError):
-        return web.json_response({"error": "not a readable video"}, status=400)
 
 
 class BurnetBaseLoadVideo:
