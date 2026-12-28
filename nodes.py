@@ -1,14 +1,17 @@
+import asyncio
 import os
 from fractions import Fraction
 
 import av
 import numpy as np
 import torch
+from aiohttp import web
 
 import comfy.model_management
 import comfy.utils
 import folder_paths
 from comfy_api.latest import InputImpl, Types
+from server import PromptServer
 
 BIGINT = 2**31 - 1
 
@@ -48,8 +51,11 @@ def timed_frames(container, stream, native_rate):
         yield held, held_time, held_time + 1 / native_rate
 
 
-def load_frames(path, force_rate, width, height, cap, skip_first, every_nth):
-    """Returns (float images BHWC, output fps, start time of the clip in the file's own clock)."""
+def load_frames(path, force_rate, width, height, cap, skip_first, every_nth, seconds=None):
+    """Returns (float images BHWC, output fps, start time of the clip in the file's own clock).
+
+    seconds: optional (start, length), used instead of skip_first and cap. Length 0 = to the end.
+    """
     kept = []
     with av.open(path) as container:
         if not container.streams.video:
@@ -58,6 +64,10 @@ def load_frames(path, force_rate, width, height, cap, skip_first, every_nth):
         stream.thread_type = "AUTO"
         native_rate = Fraction(stream.average_rate or stream.guessed_rate or 24)
         rate = Fraction(force_rate).limit_denominator(1001) if force_rate > 0 else native_rate
+        if seconds is not None:
+            start_s, length_s = seconds
+            skip_first = round(start_s * rate)
+            cap = max(1, round(length_s * rate / every_nth)) if length_s > 0 else 0
 
         expected = 0
         if stream.duration and stream.time_base:
@@ -103,7 +113,7 @@ def load_frames(path, force_rate, width, height, cap, skip_first, every_nth):
                 break
 
     if not kept:
-        raise ValueError(f"BurnetBase: no frames left to load. The video has {index} frames at this rate and skip_first_frames is {skip_first}.")
+        raise ValueError(f"BurnetBase: no frames left to load. The video has {index} frames at this rate and the cut starts at frame {skip_first}.")
 
     # Frames stay 8-bit until here and are freed as they are converted, to keep peak RAM low.
     images = torch.empty((len(kept), *kept[0].shape), dtype=torch.float32)
@@ -145,6 +155,29 @@ def load_audio(path, start, duration):
     return {"waveform": torch.from_numpy(output).unsqueeze(0), "sample_rate": sample_rate}
 
 
+def video_fps(path):
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        return float(stream.average_rate or stream.guessed_rate or 24)
+
+
+@PromptServer.instance.routes.get("/burnetbase/info")
+async def video_info(request):
+    """Original frame rate of a video, which browsers don't expose. Used by the preview."""
+    name = request.query.get("video", "")
+    base = folder_paths.annotated_filepath(name)[1] or folder_paths.get_input_directory()
+    try:
+        path = os.path.realpath(folder_paths.get_annotated_filepath(name))
+    except ValueError:  # path outside the allowed folders
+        return web.json_response({"error": "not found"}, status=404)
+    if not path.startswith(os.path.realpath(base) + os.sep) or not os.path.isfile(path):
+        return web.json_response({"error": "not found"}, status=404)
+    try:
+        return web.json_response({"fps": await asyncio.to_thread(video_fps, path)})
+    except (av.error.FFmpegError, IndexError):
+        return web.json_response({"error": "not a readable video"}, status=400)
+
+
 class BurnetBaseLoadVideo:
     @classmethod
     def INPUT_TYPES(cls):
@@ -161,7 +194,12 @@ class BurnetBaseLoadVideo:
                 "skip_first_frames": ("INT", {"default": 0, "min": 0, "max": BIGINT, "tooltip": "Frames to skip at the start of the video."}),
                 "select_every_nth": ("INT", {"default": 1, "min": 1, "max": BIGINT, "tooltip": "Keep every Nth frame in ALL outputs. 1 = every frame, 2 = every 2nd. To thin out only skip_n_images, use the setting below."}),
                 "skip_n_frames": ("INT", {"default": 23, "min": 0, "max": BIGINT, "display_name": "skip_n_images: frames to skip", "tooltip": "Only changes the skip_n_images output. Keeps 1 frame, skips this many, then repeats. 0 = keep every frame, 1 = every 2nd, 2 = every 3rd. At 24 FPS: 23 = 1 frame per second, 11 = 2 per second, 47 = 1 every 2 seconds."}),
-            }
+            },
+            "optional": {
+                "time_unit": (["frames", "seconds"], {"default": "frames", "tooltip": "Set the cut in frames or in seconds. Switching converts the values for you."}),
+                "start_seconds": ("FLOAT", {"default": 0, "min": 0, "max": 1e6, "step": 0.1, "round": 0.001, "tooltip": "Where the cut starts, in seconds. Used when time_unit is seconds."}),
+                "length_seconds": ("FLOAT", {"default": 0, "min": 0, "max": 1e6, "step": 0.1, "round": 0.001, "tooltip": "How long the cut is, in seconds. 0 = to the end. Used when time_unit is seconds."}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "VIDEO", "AUDIO", "IMAGE", "INT", "FLOAT", "FLOAT", "INT")
@@ -180,9 +218,10 @@ class BurnetBaseLoadVideo:
     CATEGORY = "BurnetBase"
     DESCRIPTION = "Loads a video at a reduced size and frame count, without cropping."
 
-    def load(self, video, force_rate, custom_width, custom_height, frame_load_cap, skip_first_frames, select_every_nth, skip_n_frames):
+    def load(self, video, force_rate, custom_width, custom_height, frame_load_cap, skip_first_frames, select_every_nth, skip_n_frames, time_unit="frames", start_seconds=0, length_seconds=0):
         path = folder_paths.get_annotated_filepath(video)
-        images, fps, start = load_frames(path, force_rate, custom_width, custom_height, frame_load_cap, skip_first_frames, select_every_nth)
+        seconds = (start_seconds, length_seconds) if time_unit == "seconds" else None
+        images, fps, start = load_frames(path, force_rate, custom_width, custom_height, frame_load_cap, skip_first_frames, select_every_nth, seconds)
         audio = load_audio(path, start, float(len(images) / fps))
         video_out = InputImpl.VideoFromComponents(Types.VideoComponents(images=images, audio=audio, frame_rate=fps))
         thinned = images[::skip_n_frames + 1]
