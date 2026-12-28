@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Test media (keep videos out of the repo)
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+
+# Logs and temp files
+*.log
+*.tmp
